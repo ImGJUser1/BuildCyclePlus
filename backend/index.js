@@ -5,16 +5,12 @@ const multer = require('multer');
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const { Pool } = require('pg');
-const { Storage } = require('@google-cloud/storage');
 const PDFDocument = require('pdfkit');
 
 const app = express();
 app.use(cors());
 app.use(express.json());
 
-// Initialize Google Cloud Storage
-const storage = new Storage();
-const bucket = storage.bucket(process.env.GCS_BUCKET);
 
 // Configure multer for memory storage (for GCS uploads)
 const upload = multer({ storage: multer.memoryStorage() });
