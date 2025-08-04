@@ -30,7 +30,11 @@ const pool = new Pool({
 });
 
 // Initialize GCS
-const storage = new Storage({ credentials: JSON.parse(process.env.GCS_KEYFILE), projectId: process.env.GCS_PROJECT_ID });
+const storage = new Storage({
+  projectId: process.env.GCS_PROJECT_ID,
+  keyFilename: process.env.GCS_KEYFILE, // Just the path
+});
+
 const bucket = storage.bucket(process.env.GCS_BUCKET);
 
 // Initialize Gemini AI
@@ -947,9 +951,6 @@ app.get('/api/health', (req, res) => {
 
 // Start Server
 const PORT = process.env.PORT || 8080;
-
-app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
-
 app.listen(PORT, () => {
   console.log(`BuildCycle+ backend listening on port ${PORT}`);
 });
