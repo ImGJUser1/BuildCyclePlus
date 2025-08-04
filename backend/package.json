@@ -1,7 +1,11 @@
 {
   "name": "buildcycle-backend",
   "version": "1.0.0",
+<<<<<<< HEAD
   "description": "Backend for BuildCycle+ construction management app",
+=======
+  "description": "",
+>>>>>>> 690fe3e3ef7189edaf168cf90e716b782fd71e29
   "main": "backend/index.js",
   "scripts": {
     "start": "node backend/index.js"
