@@ -1,613 +1,941 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
-const multer = require('multer');
+const mongoose = require('mongoose');
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
-const { Pool } = require('pg');
-const { Storage } = require('@google-cloud/storage');
+const multer = require('multer');
 const PDFDocument = require('pdfkit');
+const { Storage } = require('@google-cloud/storage');
+const { GoogleGenerativeAI } = require('@google/generative-ai');
 
+// Initialize Express
 const app = express();
-app.use(cors());
+app.use(cors({ origin: process.env.FRONTEND_URL || 'https://your-frontend.vercel.app' }));
 app.use(express.json());
-
-// Initialize Google Cloud Storage
-const storage = new Storage();
-const bucket = storage.bucket(process.env.GCS_BUCKET);
-
-// Configure multer for memory storage (for GCS uploads)
 const upload = multer({ storage: multer.memoryStorage() });
 
-// PostgreSQL connection pool setup
-const pool = new Pool({
-  user: process.env.DB_USER,
-  host: process.env.DB_HOST,
-  database: process.env.DB_NAME,
-  password: process.env.DB_PASS,
-  port: process.env.DB_PORT || 5432,
-});
+// Initialize MongoDB
+mongoose.connect(process.env.MONGO_DB_URL, { dbName: 'buildcycle' })
+  .then(() => console.log('Connected to MongoDB'))
+  .catch(err => console.error('MongoDB connection error:', err.message));
 
-// Middleware: authenticate JWT token
-function authenticateToken(req, res, next) {
-  const authHeader = req.headers['authorization'];
-  const token = authHeader && authHeader.split(' ')[1]; // Bearer TOKEN
-  if (!token) return res.status(401).json({ status: 'error', message: 'Token missing' });
+// Initialize GCS
+const storage = new Storage({ credentials: JSON.parse(process.env.GCS_KEYFILE), projectId: process.env.GCS_PROJECT_ID });
+const bucket = storage.bucket(process.env.GCS_BUCKET);
 
+// Initialize Gemini AI
+const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+const geminiModel = genAI.getGenerativeModel({ model: 'gemini-1.5-flash' });
+
+// Schemas
+const schemas = {
+  User: mongoose.model('User', new mongoose.Schema({
+    name: { type: String, required: true },
+    email: { type: String, required: true, unique: true, lowercase: true },
+    password: { type: String, required: true },
+    role: { type: String, enum: ['user', 'admin'], default: 'user' },
+    created_at: { type: Date, default: Date.now }
+  })),
+  Site: mongoose.model('Site', new mongoose.Schema({
+    name: { type: String, required: true },
+    status: { type: String, enum: ['ongoing', 'paused', 'blocked'], default: 'ongoing' },
+    coordinates: { lat: Number, lng: Number }
+  })),
+  AttendanceLog: mongoose.model('AttendanceLog', new mongoose.Schema({
+    user_id: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+    site_id: { type: mongoose.Schema.Types.ObjectId, ref: 'Site', required: true },
+    checkin_time: { type: Date, required: true },
+    checkout_time: Date,
+    latitude: Number,
+    longitude: Number,
+    asset: String,
+    notes: String
+  })),
+  SitePhoto: mongoose.model('SitePhoto', new mongoose.Schema({
+    user_id: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+    site_id: { type: mongoose.Schema.Types.ObjectId, ref: 'Site', required: true },
+    file_path: { type: String, required: true },
+    site_name: { type: String, required: true },
+    zone: String,
+    task: String,
+    notes: String,
+    phase: String,
+    uploaded_at: { type: Date, default: Date.now }
+  })),
+  PunchList: mongoose.model('PunchList', new mongoose.Schema({
+    site_photo_id: { type: mongoose.Schema.Types.ObjectId, ref: 'SitePhoto', required: true },
+    item: { type: String, required: true },
+    resolved: { type: Boolean, default: false }
+  })),
+  Material: mongoose.model('Material', new mongoose.Schema({
+    user_id: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+    site_id: { type: mongoose.Schema.Types.ObjectId, ref: 'Site', required: true },
+    name: { type: String, required: true },
+    unit: String,
+    batch_no: String,
+    delivered_at: Date,
+    used_at: Date,
+    quantity: { type: Number, required: true },
+    phase: String,
+    vendor: String,
+    cost_per_unit: Number
+  })),
+  DelayEvent: mongoose.model('DelayEvent', new mongoose.Schema({
+    site_id: { type: mongoose.Schema.Types.ObjectId, ref: 'Site', required: true },
+    reason: { type: String, required: true },
+    delay_days: { type: Number, required: true },
+    cost_impact: Number,
+    phase: String,
+    reporter_id: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+    created_at: { type: Date, default: Date.now }
+  })),
+  SafetyIncident: mongoose.model('SafetyIncident', new mongoose.Schema({
+    user_id: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+    site_id: { type: mongoose.Schema.Types.ObjectId, ref: 'Site', required: true },
+    description: { type: String, required: true },
+    happened_at: { type: Date, default: Date.now },
+    ppe_issued: Boolean
+  })),
+  Vendor: mongoose.model('Vendor', new mongoose.Schema({
+    name: { type: String, required: true },
+    contact_info: { type: Object, required: true },
+    documents: Object,
+    created_at: { type: Date, default: Date.now }
+  })),
+  VendorBill: mongoose.model('VendorBill', new mongoose.Schema({
+    vendor_id: { type: mongoose.Schema.Types.ObjectId, ref: 'Vendor', required: true },
+    description: { type: String, required: true },
+    amount: { type: Number, required: true },
+    due_date: { type: Date, required: true },
+    doc_url: String,
+    uploaded_by: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+    status: { type: String, enum: ['pending', 'paid'], default: 'pending' },
+    uploaded_at: { type: Date, default: Date.now }
+  })),
+  Machinery: mongoose.model('Machinery', new mongoose.Schema({
+    name: { type: String, required: true },
+    usage_start: { type: Date, required: true },
+    usage_end: Date,
+    idle_time: Number,
+    rental_cost_per_minute: Number,
+    site_id: { type: mongoose.Schema.Types.ObjectId, ref: 'Site', required: true }
+  })),
+  Wage: mongoose.model('Wage', new mongoose.Schema({
+    user_id: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+    work_log_id: { type: mongoose.Schema.Types.ObjectId, ref: 'AttendanceLog', required: true },
+    hours: Number,
+    payout: Number,
+    lateness_penalty: Number,
+    status: { type: String, enum: ['pending', 'paid'], default: 'pending' },
+    approved_by: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }
+  })),
+  Checklist: mongoose.model('Checklist', new mongoose.Schema({
+    phase: { type: String, required: true },
+    tasks: [{ task: String, completed: Boolean }],
+    site_id: { type: mongoose.Schema.Types.ObjectId, ref: 'Site', required: true }
+  })),
+  AuditDoc: mongoose.model('AuditDoc', new mongoose.Schema({
+    type: { type: String, required: true },
+    file_path: { type: String, required: true },
+    uploaded_at: { type: Date, default: Date.now }
+  })),
+  EmergencyContact: mongoose.model('EmergencyContact', new mongoose.Schema({
+    site_id: { type: mongoose.Schema.Types.ObjectId, ref: 'Site', required: true },
+    name: { type: String, required: true },
+    phone: { type: String, required: true },
+    role: String
+  })),
+  Anomaly: mongoose.model('Anomaly', new mongoose.Schema({
+    type: { type: String, required: true },
+    description: { type: String, required: true },
+    severity: { type: String, enum: ['Low', 'Medium', 'High'], required: true },
+    detected_at: { type: Date, default: Date.now }
+  })),
+  Notification: mongoose.model('Notification', new mongoose.Schema({
+    vendor_id: { type: mongoose.Schema.Types.ObjectId, ref: 'Vendor', required: true },
+    message: { type: String, required: true },
+    type: { type: String, enum: ['billing', 'inspection', 'safety'], required: true },
+    created_at: { type: Date, default: Date.now }
+  }))
+};
+
+// Middleware
+const authenticateToken = (req, res, next) => {
+  const token = req.headers.authorization?.split(' ')[1];
+  if (!token) return res.status(401).json({ status: 'error', message: 'Access token required' });
   jwt.verify(token, process.env.JWT_SECRET, (err, user) => {
-    if (err) return res.status(403).json({ status: 'error', message: 'Invalid/Expired token' });
+    if (err) return res.status(403).json({ status: 'error', message: 'Invalid or expired token' });
     req.user = user;
     next();
   });
-}
+};
 
-// Middleware: authorize only admins
-function authorizeAdmin(req, res, next) {
-  if (req.user.role !== 'admin')
-    return res.status(403).json({ status: 'error', message: 'Admin access required' });
+const authorizeAdmin = (req, res, next) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ status: 'error', message: 'Admin access required' });
   next();
-}
+};
 
-// Anomaly detection logic
-async function detectAnomalies() {
-  const anomalies = [];
-
-  // 1. Long work hours (workers logged > 12 hours in a day)
-  const longHours = await pool.query(`
-    SELECT u.name, 
-           EXTRACT(EPOCH FROM (a.checkout_time - a.checkin_time))/3600 AS hours
-    FROM attendance_logs a
-    JOIN users u ON a.user_id = u.id
-    WHERE a.checkout_time IS NOT NULL
-      AND a.checkin_time >= NOW() - INTERVAL '1 DAY'
-      AND EXTRACT(EPOCH FROM (a.checkout_time - a.checkin_time))/3600 > 12
-  `);
-
-  longHours.rows.forEach(row => {
-    anomalies.push({
-      type: 'Long Work Hours',
-      description: `${row.name} logged ${parseFloat(row.hours).toFixed(2)} hours in the last day.`,
-      severity: 'High'
-    });
-  });
-
-  // 2. Duplicate bills
-  const dupBills = await pool.query(`
-    SELECT vb.vendor_id, v.name as vendor, vb.amount, COUNT(*) as count
-    FROM vendor_bills vb
-    JOIN vendors v ON vb.vendor_id = v.id
-    WHERE vb.uploaded_at >= NOW() - INTERVAL '7 DAY'
-    GROUP BY vb.vendor_id, v.name, vb.amount
-    HAVING COUNT(*) > 1
-  `);
-
-  dupBills.rows.forEach(row => {
-    anomalies.push({
-      type: 'Duplicate Vendor Bills',
-      description: `Vendor ${row.vendor} has ${row.count} bills of Rs.${row.amount} created in the last week.`,
-      severity: 'Medium'
-    });
-  });
-
-  // 3. Spike in material usage
-  const materialUsage = await pool.query(`
-    SELECT SUM(quantity) AS total_qty
-    FROM materials
-    WHERE delivered_at >= NOW() - INTERVAL '1 DAY'
-  `);
-
-  if (materialUsage.rows[0].total_qty > 1000) {
-    anomalies.push({
-      type: 'Material Usage Spike',
-      description: `High material usage detected: ${materialUsage.rows[0].total_qty} units today.`,
-      severity: 'Medium'
-    });
+// Gemini AI Helpers
+const generatePunchList = async (imageUrl, phase) => {
+  try {
+    const result = await geminiModel.generateContent(`Analyze construction site photo at ${imageUrl} for phase ${phase}. Generate a punch list (e.g., fix cracks, clean debris).`);
+    return result.response.text().split('\n').filter(item => item.trim()).map(item => ({ item, resolved: false }));
+  } catch (err) {
+    console.error('Gemini AI punch list error:', err.message);
+    return [];
   }
+};
 
+const extractBOQ = async (pdfUrl) => {
+  try {
+    const result = await geminiModel.generateContent(`Extract quantities (e.g., cement bags, steel bars) from PDF at ${pdfUrl}. Return JSON format.`);
+    return JSON.parse(result.response.text());
+  } catch (err) {
+    console.error('Gemini AI BOQ extraction error:', err.message);
+    return {};
+  }
+};
+
+const compareDrawingToPhoto = async (drawingUrl, photoUrl) => {
+  try {
+    const result = await geminiModel.generateContent(`Compare construction drawing at ${drawingUrl} with site photo at ${photoUrl}. Describe progress (e.g., walls built, beams installed).`);
+    return result.response.text();
+  } catch (err) {
+    console.error('Gemini AI comparison error:', err.message);
+    return 'Unable to compare drawing and photo';
+  }
+};
+
+const detectAnomalies = async () => {
+  const anomalies = [];
+  try {
+    // Long work hours
+    const longHours = await schemas.AttendanceLog.aggregate([
+      { $match: { checkout_time: { $ne: null }, checkin_time: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) } } },
+      { $lookup: { from: 'users', localField: 'user_id', foreignField: '_id', as: 'user' } },
+      { $unwind: '$user' },
+      { $project: { name: '$user.name', hours: { $divide: [{ $subtract: ['$checkout_time', '$checkin_time'] }, 3600000] } } },
+      { $match: { hours: { $gt: 12 } } }
+    ]);
+    anomalies.push(...longHours.map(row => ({
+      type: 'Long Work Hours',
+      description: `${row.name} logged ${row.hours.toFixed(2)} hours`,
+      severity: 'High'
+    })));
+    // Overstaffing
+    const overstaffing = await schemas.AttendanceLog.aggregate([
+      { $match: { checkin_time: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) } } },
+      { $group: { _id: '$site_id', count: { $sum: 1 } } },
+      { $match: { count: { $gt: 20 } } },
+      { $lookup: { from: 'sites', localField: '_id', foreignField: '_id', as: 'site' } },
+      { $unwind: '$site' }
+    ]);
+    anomalies.push(...overstaffing.map(s => ({
+      type: 'Overstaffing',
+      description: `Site ${s.site.name} has ${s.count} workers`,
+      severity: 'Medium'
+    })));
+    // Billing anomalies (simplified, no Gemini AI for now due to cost)
+    const bills = await schemas.VendorBill.aggregate([
+      { $group: { _id: { vendor_id: '$vendor_id', description: '$description', amount: '$amount' }, count: { $sum: 1 } } },
+      { $match: { count: { $gt: 1 } } }
+    ]);
+    anomalies.push(...bills.map(b => ({
+      type: 'Duplicate Bill',
+      description: `Vendor ${b._id.vendor_id} has ${b.count} identical bills for ${b._id.description} (₹${b._id.amount})`,
+      severity: 'High'
+    })));
+    await schemas.Anomaly.insertMany(anomalies);
+  } catch (err) {
+    console.error('Anomaly detection error:', err.message);
+  }
   return anomalies;
-}
+};
 
-// --------- Health Check -----------
-app.get('/api/health', (req, res) => {
-  res.json({ status: 'OK', message: 'Backend server running!' });
-});
-
-// --------- User Signup -----------
-app.post('/api/signup', async (req, res) => {
+// Authentication Routes
+app.post('/api/auth/signup', async (req, res) => {
   try {
     const { name, email, password } = req.body;
-    if (!name || !email || !password)
-      return res.status(400).json({ status: 'error', message: 'Name, email, and password required' });
-    const hashedPwd = await bcrypt.hash(password, 10);
-
-    const result = await pool.query(
-      'INSERT INTO users (name, email, password, role) VALUES ($1, $2, $3, $4) RETURNING id, name, email, role',
-      [name, email.toLowerCase(), hashedPwd, 'user']
-    );
-    res.json({ status: 'success', user: result.rows[0] });
-  } catch (e) {
-    if (e.code === '23505') // Unique violation
-      return res.status(409).json({ status: 'error', message: 'Email already in use' });
-    res.status(500).json({ status: 'error', message: e.message });
+    if (!name || !email || !password) return res.status(400).json({ status: 'error', message: 'Name, email, and password required' });
+    const hashedPassword = await bcrypt.hash(password, 10);
+    const user = await schemas.User.create({ name, email, password: hashedPassword });
+    const token = jwt.sign({ userId: user._id, role: user.role }, process.env.JWT_SECRET, { expiresIn: '12h' });
+    res.json({ status: 'success', token, user: { id: user._id, name, email, role: user.role } });
+  } catch (err) {
+    console.error('Signup error:', err.message);
+    if (err.code === 11000) return res.status(409).json({ status: 'error', message: 'Email already in use' });
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to create user' });
   }
 });
 
-// --------- User Login with JWT -----------
-app.post('/api/login', async (req, res) => {
+app.post('/api/auth/login', async (req, res) => {
   try {
     const { email, password } = req.body;
-    if (!email || !password)
-      return res.status(400).json({ status: 'error', message: 'Email and password required' });
-
-    const userRes = await pool.query('SELECT id, name, email, password, role FROM users WHERE email=$1', [
-      email.toLowerCase(),
-    ]);
-
-    if (userRes.rows.length === 0)
-      return res.status(401).json({ status: 'fail', message: 'Invalid credentials' });
-
-    const user = userRes.rows[0];
-    const valid = await bcrypt.compare(password, user.password);
-    if (!valid) return res.status(401).json({ status: 'fail', message: 'Invalid credentials' });
-
-    const token = jwt.sign(
-      { userId: user.id, role: user.role, name: user.name, email: user.email },
-      process.env.JWT_SECRET,
-      { expiresIn: '12h' }
-    );
-
-    res.json({ status: 'success', token, user: { id: user.id, name: user.name, email: user.email, role: user.role } });
-  } catch (e) {
-    res.status(500).json({ status: 'error', message: e.message });
-  }
-});
-
-// --------- Attendance Logs ---------
-
-// User check-in (authenticated)
-app.post('/api/checkin', authenticateToken, async (req, res) => {
-  try {
-    const { latitude, longitude, asset, notes } = req.body;
-    const userId = req.user.userId;
-    const result = await pool.query(
-      `INSERT INTO attendance_logs 
-       (user_id, checkin_time, latitude, longitude, asset, notes)
-       VALUES ($1, NOW(), $2, $3, $4, $5) RETURNING *`,
-      [userId, latitude || null, longitude || null, asset || null, notes || null]
-    );
-    res.json({ status: 'success', checkin: result.rows[0] });
+    if (!email || !password) return res.status(400).json({ status: 'error', message: 'Email and password required' });
+    const user = await schemas.User.findOne({ email: email.toLowerCase() });
+    if (!user || !(await bcrypt.compare(password, user.password))) {
+      return res.status(401).json({ status: 'error', message: 'Invalid email or password' });
+    }
+    const token = jwt.sign({ userId: user._id, role: user.role }, process.env.JWT_SECRET, { expiresIn: '12h' });
+    res.json({ status: 'success', token, user: { id: user._id, name: user.name, email, role: user.role } });
   } catch (err) {
-    res.status(500).json({ status: 'error', message: err.message });
+    console.error('Login error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to login' });
   }
 });
 
-// User check-out (authenticated)
-app.post('/api/checkout', authenticateToken, async (req, res) => {
+// LiveWork Grid™ Routes
+app.post('/api/attendance/checkin', authenticateToken, async (req, res) => {
   try {
-    const { logId } = req.body;
-    if (!logId) return res.status(400).json({ status: 'error', message: 'logId required' });
-    const result = await pool.query(
-      'UPDATE attendance_logs SET checkout_time = NOW() WHERE id = $1 RETURNING *',
-      [logId]
-    );
-    if (result.rows.length === 0)
-      return res.status(404).json({ status: 'error', message: 'Log not found' });
-    res.json({ status: 'success', checkout: result.rows[0] });
+    const { site_id, latitude, longitude, asset, notes } = req.body;
+    if (!site_id) return res.status(400).json({ status: 'error', message: 'Site ID required' });
+    const log = await schemas.AttendanceLog.create({
+      user_id: req.user.userId,
+      site_id,
+      checkin_time: new Date(),
+      latitude,
+      longitude,
+      asset,
+      notes
+    });
+    res.json({ status: 'success', log });
   } catch (err) {
-    res.status(500).json({ status: 'error', message: err.message });
+    console.error('Checkin error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to check in' });
   }
 });
 
-// Get today's attendance logs (admin only)
+app.post('/api/attendance/checkout', authenticateToken, async (req, res) => {
+  try {
+    const { checkin_id } = req.body;
+    if (!checkin_id) return res.status(400).json({ status: 'error', message: 'Check-in ID required' });
+    const log = await schemas.AttendanceLog.findByIdAndUpdate(checkin_id, { checkout_time: new Date() }, { new: true });
+    if (!log) return res.status(404).json({ status: 'error', message: 'Check-in not found' });
+    res.json({ status: 'success', log });
+  } catch (err) {
+    console.error('Checkout error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to check out' });
+  }
+});
+
 app.get('/api/attendance/today', authenticateToken, authorizeAdmin, async (req, res) => {
   try {
-    const logs = await pool.query(`
-      SELECT al.*, u.name FROM attendance_logs al
-      JOIN users u ON al.user_id = u.id
-      WHERE DATE(al.checkin_time) = CURRENT_DATE
-      ORDER BY al.checkin_time DESC
-    `);
-    res.json({ status: 'success', logs: logs.rows });
+    const logs = await schemas.AttendanceLog.find({ checkin_time: { $gte: new Date().setHours(0, 0, 0, 0) } })
+      .populate('user_id', 'name')
+      .populate('site_id', 'name')
+      .sort({ checkin_time: -1 });
+    res.json({ status: 'success', logs });
   } catch (err) {
-    res.status(500).json({ status: 'error', message: err.message });
+    console.error('Attendance fetch error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to fetch attendance' });
   }
 });
 
-// --------- Site Photo & Punch List with GCS ---------
-
-// Upload photo to GCS + generate punch list (authenticated)
-app.post('/api/upload-photo', authenticateToken, upload.single('photo'), async (req, res) => {
+app.post('/api/machinery/usage', authenticateToken, async (req, res) => {
   try {
-    const { siteName, notes, phase } = req.body;
-    const userId = req.user.userId;
-    const file = req.file;
-
-    if (!file) return res.status(400).json({ status: 'error', message: 'File missing' });
-    if (!siteName) return res.status(400).json({ status: 'error', message: 'siteName required' });
-
-    const gcsFileName = `photos/${Date.now()}_${file.originalname}`;
-    const gcsFile = bucket.file(gcsFileName);
-
-    const stream = gcsFile.createWriteStream({
-      metadata: { contentType: file.mimetype },
+    const { name, usage_start, usage_end, site_id, rental_cost_per_minute } = req.body;
+    if (!name || !usage_start || !site_id) return res.status(400).json({ status: 'error', message: 'Name, usage start, and site ID required' });
+    const machinery = await schemas.Machinery.create({
+      name,
+      usage_start,
+      usage_end,
+      idle_time: usage_end ? (new Date(usage_end) - new Date(usage_start)) / 60000 : 0,
+      rental_cost_per_minute,
+      site_id
     });
-
-    stream.on('error', (err) => {
-      return res.status(500).json({ status: 'error', message: err.message });
-    });
-
-    stream.on('finish', async () => {
-      const publicUrl = `https://storage.googleapis.com/${process.env.GCS_BUCKET}/${gcsFileName}`;
-
-      const photoInsert = await pool.query(
-        `INSERT INTO site_photos (user_id, file_path, site_name, notes, phase)
-         VALUES ($1, $2, $3, $4, $5) RETURNING *`,
-        [userId, publicUrl, siteName, notes || null, phase || null]
-      );
-
-      // Mock punch list generation (replace with AI later)
-      const punchItems = ['Clean up debris', 'Fix wall defect'];
-      for (const item of punchItems) {
-        await pool.query('INSERT INTO punch_lists (site_photo_id, item) VALUES ($1, $2)', [
-          photoInsert.rows[0].id,
-          item,
-        ]);
-      }
-
-      res.json({ status: 'success', photo: photoInsert.rows[0], punchList: punchItems });
-    });
-
-    stream.end(file.buffer);
-  } catch (e) {
-    res.status(500).json({ status: 'error', message: e.message });
+    res.json({ status: 'success', machinery });
+  } catch (err) {
+    console.error('Machinery usage error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to log machinery usage' });
   }
 });
 
-// Get all site photos with punch lists (admin only)
-app.get('/api/site-photos', authenticateToken, authorizeAdmin, async (req, res) => {
+app.post('/api/wages/calculate', authenticateToken, authorizeAdmin, async (req, res) => {
   try {
-    const photos = await pool.query(`
-      SELECT sp.*, u.name AS user_name
-      FROM site_photos sp
-      JOIN users u ON sp.user_id = u.id
-      ORDER BY sp.uploaded_at DESC
-    `);
-
-    for (const photo of photos.rows) {
-      const punchListRes = await pool.query(
-        'SELECT id, item, resolved FROM punch_lists WHERE site_photo_id = $1 ORDER BY id',
-        [photo.id]
-      );
-      photo.punchList = punchListRes.rows;
-    }
-
-    res.json({ status: 'success', photos: photos.rows });
-  } catch (e) {
-    res.status(500).json({ status: 'error', message: e.message });
+    const logs = await schemas.AttendanceLog.find({ checkin_time: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) } });
+    const wages = logs.map(log => {
+      const hours = log.checkout_time ? (log.checkout_time - log.checkin_time) / 3600000 : 0;
+      const penalty = log.checkin_time > new Date().setHours(9, 0, 0, 0) ? 0.1 * hours * 500 : 0;
+      return {
+        user_id: log.user_id,
+        work_log_id: log._id,
+        hours,
+        payout: hours * 500,
+        lateness_penalty: penalty
+      };
+    });
+    await schemas.Wage.insertMany(wages);
+    res.json({ status: 'success', wages });
+  } catch (err) {
+    console.error('Wage calculation error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to calculate wages' });
   }
 });
 
-// Mark a punch list item as resolved (admin only)
-app.patch('/api/punch-list/:id', authenticateToken, authorizeAdmin, async (req, res) => {
+// WorkIntel™ Routes
+app.post('/api/photos/upload', authenticateToken, upload.single('photo'), async (req, res) => {
   try {
-    const punchId = req.params.id;
-    const result = await pool.query(
-      'UPDATE punch_lists SET resolved = TRUE WHERE id = $1 RETURNING *',
-      [punchId]
-    );
-    if (result.rows.length === 0)
-      return res.status(404).json({ status: 'error', message: 'Punch list item not found' });
-    res.json({ status: 'success', punchItem: result.rows[0] });
-  } catch (e) {
-    res.status(500).json({ status: 'error', message: e.message });
+    const { site_id, site_name, zone, task, notes, phase } = req.body;
+    if (!req.file || !site_id || !site_name) return res.status(400).json({ status: 'error', message: 'Photo, site ID, and site name required' });
+    const fileName = `photos/${Date.now()}_${req.file.originalname}`;
+    const file = bucket.file(fileName);
+    await file.save(req.file.buffer, { contentType: req.file.mimetype });
+    const fileUrl = `https://storage.googleapis.com/${process.env.GCS_BUCKET}/${fileName}`;
+    const photo = await schemas.SitePhoto.create({
+      user_id: req.user.userId,
+      site_id,
+      file_path: fileUrl,
+      site_name,
+      zone,
+      task,
+      notes,
+      phase
+    });
+    const punchItems = await generatePunchList(fileUrl, phase || 'unknown');
+    await schemas.PunchList.insertMany(punchItems.map(item => ({ site_photo_id: photo._id, ...item })));
+    res.json({ status: 'success', photo, punchItems });
+  } catch (err) {
+    console.error('Photo upload error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to upload photo' });
   }
 });
 
-// --------- Weekly Report with PDF ---------
+app.get('/api/photos', authenticateToken, authorizeAdmin, async (req, res) => {
+  try {
+    const photos = await schemas.SitePhoto.find()
+      .populate('user_id', 'name')
+      .populate('site_id', 'name');
+    const photosWithPunchLists = await Promise.all(photos.map(async photo => ({
+      ...photo.toObject(),
+      punchList: await schemas.PunchList.find({ site_photo_id: photo._id })
+    })));
+    res.json({ status: 'success', photos: photosWithPunchLists });
+  } catch (err) {
+    console.error('Photo fetch error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to fetch photos' });
+  }
+});
 
+app.put('/api/punch-list/:id', authenticateToken, async (req, res) => {
+  try {
+    const punch = await schemas.PunchList.findByIdAndUpdate(req.params.id, { resolved: true }, { new: true });
+    if (!punch) return res.status(404).json({ status: 'error', message: 'Punch list item not found' });
+    res.json({ status: 'success', punch });
+  } catch (err) {
+    console.error('Punch list update error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to update punch list' });
+  }
+});
+
+app.post('/api/checklists', authenticateToken, async (req, res) => {
+  try {
+    const { phase, site_id } = req.body;
+    if (!phase || !site_id) return res.status(400).json({ status: 'error', message: 'Phase and site ID required' });
+    const tasks = phase === 'foundation' ? ['Pour concrete', 'Check alignment'] : ['Install fixtures', 'Paint walls'];
+    const checklist = await schemas.Checklist.create({
+      phase,
+      tasks: tasks.map(task => ({ task, completed: false })),
+      site_id
+    });
+    res.json({ status: 'success', checklist });
+  } catch (err) {
+    console.error('Checklist creation error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to create checklist' });
+  }
+});
+
+app.get('/api/progress/deviance', authenticateToken, async (req, res) => {
+  try {
+    const logs = await schemas.AttendanceLog.find({ checkin_time: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) } })
+      .populate('user_id', 'name');
+    const deviations = logs.filter(log => log.checkin_time < new Date().setHours(7, 0, 0, 0)).map(log => ({
+      type: 'Early Start',
+      description: `User ${log.user_id.name} started early at ${log.checkin_time.toISOString()}`,
+      severity: 'Low'
+    }));
+    res.json({ status: 'success', deviations });
+  } catch (err) {
+    console.error('Deviance fetch error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to fetch deviations' });
+  }
+});
+
+// DocFusion™ Routes
 app.get('/api/reports/weekly', authenticateToken, authorizeAdmin, async (req, res) => {
   try {
-    // Fetch attendance logs
-    const attendance = await pool.query(`
-      SELECT u.name, al.checkin_time, al.checkout_time
-      FROM attendance_logs al
-      JOIN users u ON al.user_id = u.id
-      WHERE al.checkin_time >= NOW() - INTERVAL '7 days'
-      ORDER BY al.checkin_time DESC
-    `);
-
-    // Fetch site photos with punch lists
-    const photos = await pool.query(`
-      SELECT sp.*, u.name AS user_name
-      FROM site_photos sp
-      JOIN users u ON sp.user_id = u.id
-      WHERE sp.uploaded_at >= NOW() - INTERVAL '7 days'
-      ORDER BY sp.uploaded_at DESC
-    `);
-
-    for (const photo of photos.rows) {
-      const punchListRes = await pool.query(
-        'SELECT id, item, resolved FROM punch_lists WHERE site_photo_id = $1 ORDER BY id',
-        [photo.id]
-      );
-      photo.punchList = punchListRes.rows;
-    }
-
-    // Generate PDF
+    const [attendance, photos] = await Promise.all([
+      schemas.AttendanceLog.find({ checkin_time: { $gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000) } })
+        .populate('user_id', 'name')
+        .sort({ checkin_time: -1 }),
+      schemas.SitePhoto.find({ uploaded_at: { $gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000) } })
+        .populate('user_id', 'name')
+        .sort({ uploaded_at: -1 })
+    ]);
+    const photosWithPunchLists = await Promise.all(photos.map(async photo => ({
+      ...photo.toObject(),
+      punchList: await schemas.PunchList.find({ site_photo_id: photo._id })
+    })));
     const doc = new PDFDocument();
-    res.setHeader('Content-Disposition', 'attachment; filename=weekly_report.pdf');
     res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', 'attachment; filename=weekly_report.pdf');
     doc.pipe(res);
-
-    // PDF Content
     doc.fontSize(20).text('BuildCycle+ Weekly Report', { align: 'center' });
     doc.moveDown();
-
-    // Attendance Section
     doc.fontSize(16).text('Attendance Logs:');
     doc.moveDown(0.5);
-    if (attendance.rows.length === 0) {
-      doc.fontSize(12).text('No attendance logs for the past week.');
-    } else {
-      attendance.rows.forEach((row) => {
-        const checkout = row.checkout_time ? row.checkout_time.toISOString() : 'Present';
-        doc.fontSize(12).text(`${row.name}: ${row.checkin_time.toISOString()} - ${checkout}`);
-      });
-    }
-
-    // Photos and Punch Lists Section
+    if (!attendance.length) doc.fontSize(12).text('No attendance logs for the past week.');
+    else attendance.forEach(log => {
+      doc.fontSize(12).text(`${log.user_id.name}: ${log.checkin_time.toISOString()} - ${log.checkout_time?.toISOString() || 'Active'}`);
+    });
     doc.moveDown();
     doc.fontSize(16).text('Site Photos and Punch Lists:');
     doc.moveDown(0.5);
-    if (photos.rows.length === 0) {
-      doc.fontSize(12).text('No site photos for the past week.');
-    } else {
-      photos.rows.forEach((photo) => {
-        doc.fontSize(12).text(`Site: ${photo.site_name} (Uploaded by ${photo.user_name})`);
-        doc.text(`Photo URL: ${photo.file_path}`);
-        if (photo.notes) doc.text(`Notes: ${photo.notes}`);
-        if (photo.phase) doc.text(`Phase: ${photo.phase}`);
-        doc.text('Punch List:');
-        if (photo.punchList.length === 0) {
-          doc.text('  - No punch list items.');
-        } else {
-          photo.punchList.forEach((item) => {
-            doc.text(`  - ${item.item} (Resolved: ${item.resolved})`);
-          });
-        }
-        doc.moveDown(0.5);
-      });
-    }
-
+    if (!photosWithPunchLists.length) doc.fontSize(12).text('No site photos for the past week.');
+    else photosWithPunchLists.forEach(photo => {
+      doc.fontSize(12).text(`Site: ${photo.site_name} (Uploaded by ${photo.user_id.name})`);
+      doc.text(`Photo: ${photo.file_path}`);
+      if (photo.notes) doc.text(`Notes: ${photo.notes}`);
+      if (photo.phase) doc.text(`Phase: ${photo.phase}`);
+      doc.text('Punch List:');
+      if (!photo.punchList.length) doc.text('  - No items.');
+      else photo.punchList.forEach(item => doc.text(`  - ${item.item} (Resolved: ${item.resolved})`));
+      doc.moveDown(0.5);
+    });
     doc.end();
   } catch (err) {
-    res.status(500).json({ status: 'error', message: err.message });
+    console.error('Weekly report error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to generate report' });
   }
 });
 
-// --------- Dashboard KPIs ---------
+app.get('/api/client-view/:site_id', authenticateToken, async (req, res) => {
+  try {
+    const { site_id } = req.params;
+    const [photos, logs] = await Promise.all([
+      schemas.SitePhoto.find({ site_id }).populate('user_id', 'name'),
+      schemas.AttendanceLog.find({ site_id }).populate('user_id', 'name')
+    ]);
+    res.json({ status: 'success', photos, logs });
+  } catch (err) {
+    console.error('Client view error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to fetch client view' });
+  }
+});
+
+app.get('/api/templates/boq', authenticateToken, async (req, res) => {
+  try {
+    const materials = await schemas.Material.find();
+    const doc = new PDFDocument();
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', 'attachment; filename=boq.pdf');
+    doc.pipe(res);
+    doc.fontSize(16).text('Bill of Quantities');
+    doc.moveDown();
+    if (!materials.length) doc.fontSize(12).text('No materials recorded.');
+    else materials.forEach(m => doc.fontSize(12).text(`${m.name}: ${m.quantity} ${m.unit || 'units'}`));
+    doc.end();
+  } catch (err) {
+    console.error('BOQ template error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to generate BOQ' });
+  }
+});
+
+// PulseMesh™ Routes
+app.get('/api/site-canvas', authenticateToken, async (req, res) => {
+  try {
+    const sites = await schemas.Site.find();
+    res.json({ status: 'success', sites });
+  } catch (err) {
+    console.error('Site canvas error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to fetch sites' });
+  }
+});
+
+app.get('/api/kpi-pulseboard', authenticateToken, async (req, res) => {
+  try {
+    const vendors = await schemas.VendorBill.aggregate([
+      { $group: { 
+        _id: '$vendor_id', 
+        totalBills: { $sum: 1 }, 
+        paidBills: { $sum: { $cond: [{ $eq: ['$status', 'paid'] }, 1, 0] } },
+        totalAmount: { $sum: '$amount' }
+      } },
+      { $lookup: { from: 'vendors', localField: '_id', foreignField: '_id', as: 'vendor' } },
+      { $unwind: '$vendor' },
+      { $project: { 
+        name: '$vendor.name', 
+        score: { $multiply: [{ $divide: ['$paidBills', '$totalBills'] }, 100] },
+        totalAmount: 1
+      } }
+    ]);
+    res.json({ status: 'success', vendors });
+  } catch (err) {
+    console.error('KPI pulseboard error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to fetch KPIs' });
+  }
+});
+
+// MatriLedger™ Routes
+app.post('/api/materials', authenticateToken, async (req, res) => {
+  try {
+    const { name, unit, batch_no, delivered_at, used_at, quantity, phase, vendor, cost_per_unit, site_id } = req.body;
+    if (!name || !quantity || !site_id) return res.status(400).json({ status: 'error', message: 'Name, quantity, and site ID required' });
+    const material = await schemas.Material.create({
+      user_id: req.user.userId,
+      site_id,
+      name,
+      unit,
+      batch_no,
+      delivered_at,
+      used_at,
+      quantity,
+      phase,
+      vendor,
+      cost_per_unit
+    });
+    res.json({ status: 'success', material });
+  } catch (err) {
+    console.error('Material creation error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to create material' });
+  }
+});
+
+app.get('/api/materials', authenticateToken, async (req, res) => {
+  try {
+    const materials = await schemas.Material.find().populate('site_id', 'name');
+    res.json({ status: 'success', materials });
+  } catch (err) {
+    console.error('Material fetch error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to fetch materials' });
+  }
+});
+
+app.get('/api/materials/forecast', authenticateToken, async (req, res) => {
+  try {
+    const materials = await schemas.Material.find();
+    const forecasts = materials.map(m => {
+      const usageRate = m.quantity / 30; // Simplified: assumes 30-day usage
+      const daysLeft = usageRate ? m.quantity / usageRate : 0;
+      return { name: m.name, daysLeft: Math.round(daysLeft), shortage: daysLeft < 7 ? 'Critical' : 'Safe' };
+    });
+    res.json({ status: 'success', forecasts });
+  } catch (err) {
+    console.error('Material forecast error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to generate forecast' });
+  }
+});
+
+// BudgetCraft™ Routes
+app.post('/api/delays', authenticateToken, async (req, res) => {
+  try {
+    const { reason, delay_days, cost_impact, phase, site_id } = req.body;
+    if (!reason || !delay_days || !site_id) return res.status(400).json({ status: 'error', message: 'Reason, delay days, and site ID required' });
+    const delay = await schemas.DelayEvent.create({
+      site_id,
+      reason,
+      delay_days,
+      cost_impact,
+      phase,
+      reporter_id: req.user.userId
+    });
+    res.json({ status: 'success', delay });
+  } catch (err) {
+    console.error('Delay creation error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to create delay' });
+  }
+});
+
+app.get('/api/delays', authenticateToken, async (req, res) => {
+  try {
+    const delays = await schemas.DelayEvent.find().populate('site_id', 'name');
+    res.json({ status: 'success', delays });
+  } catch (err) {
+    console.error('Delay fetch error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to fetch delays' });
+  }
+});
+
+app.get('/api/delays/impact', authenticateToken, async (req, res) => {
+  try {
+    const delays = await schemas.DelayEvent.find().populate('site_id', 'name');
+    const impacts = delays.map(d => ({
+      site_name: d.site_id?.name || 'Unknown',
+      cost_impact: d.cost_impact || 0,
+      manpower_impact: d.delay_days * 10 // Simplified: 10 workers per day
+    }));
+    res.json({ status: 'success', impacts });
+  } catch (err) {
+    console.error('Delay impact error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to fetch delay impacts' });
+  }
+});
 
 app.get('/api/dashboard', authenticateToken, async (req, res) => {
   try {
-    const todayCount = await pool.query(`SELECT COUNT(*) FROM attendance_logs WHERE DATE(checkin_time) = CURRENT_DATE`);
-    const ongoingCount = await pool.query(`SELECT COUNT(*) FROM attendance_logs WHERE checkout_time IS NULL`);
-    const openPunchesCount = await pool.query(`SELECT COUNT(*) FROM punch_lists WHERE resolved = FALSE`);
-    const photosCount = await pool.query(`SELECT COUNT(*) FROM site_photos`);
-    const phaseKPIs = await pool.query(`SELECT phase, COUNT(*) AS uploads FROM site_photos GROUP BY phase`);
-
-    const resources = {
-      labour: parseInt(todayCount.rows[0].count),
-      material: 7, // Static for now
-      machinery: 3, // Static for now
-    };
-
-    res.json({
-      activeToday: parseInt(todayCount.rows[0].count),
-      currentlyOnSite: parseInt(ongoingCount.rows[0].count),
-      openPunches: parseInt(openPunchesCount.rows[0].count),
-      progressPhotos: parseInt(photosCount.rows[0].count),
-      resources,
-      phaseKPIs: phaseKPIs.rows,
-    });
-  } catch (e) {
-    res.status(500).json({ status: 'error', message: e.message });
-  }
-});
-
-// --------- Materials Endpoints ---------
-
-// Add a material entry (Protected, any logged-in user)
-app.post('/api/materials', authenticateToken, async (req, res) => {
-  const { name, unit, batch_no, delivered_at, used_at, quantity, phase, vendor, cost_per_unit } = req.body;
-  const userId = req.user.userId;
-  try {
-    const result = await pool.query(
-      `INSERT INTO materials (name, unit, batch_no, delivered_at, used_at, quantity, phase, vendor, cost_per_unit, user_id)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
-      [name, unit, batch_no, delivered_at, used_at, quantity, phase, vendor, cost_per_unit, userId]
-    );
-    res.json({ status: 'success', material: result.rows[0] });
+    const [activeWorkers, openPunchItems, materialCosts] = await Promise.all([
+      schemas.AttendanceLog.countDocuments({ checkin_time: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) }, checkout_time: null }),
+      schemas.PunchList.countDocuments({ resolved: false }),
+      schemas.Material.aggregate([
+        { $group: { _id: '$vendor', total: { $sum: { $multiply: ['$quantity', '$cost_per_unit'] } } } }
+      ])
+    ]);
+    res.json({ status: 'success', activeWorkers, openPunchItems, materialCosts });
   } catch (err) {
-    res.status(500).json({ status: 'error', message: err.message });
+    console.error('Dashboard error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to fetch dashboard data' });
   }
 });
 
-// View all materials (Admin only)
-app.get('/api/materials', authenticateToken, authorizeAdmin, async (req, res) => {
+// DrawSync™ Routes
+app.post('/api/boq/extract', authenticateToken, upload.single('pdf'), async (req, res) => {
   try {
-    const result = await pool.query('SELECT * FROM materials ORDER BY delivered_at DESC');
-    res.json({ status: 'success', materials: result.rows });
+    if (!req.file) return res.status(400).json({ status: 'error', message: 'PDF file required' });
+    const fileName = `boq/${Date.now()}_${req.file.originalname}`;
+    const file = bucket.file(fileName);
+    await file.save(req.file.buffer, { contentType: 'application/pdf' });
+    const fileUrl = `https://storage.googleapis.com/${process.env.GCS_BUCKET}/${fileName}`;
+    const quantities = await extractBOQ(fileUrl);
+    res.json({ status: 'success', quantities, fileUrl });
   } catch (err) {
-    res.status(500).json({ status: 'error', message: err.message });
+    console.error('BOQ extraction error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to extract BOQ' });
   }
 });
 
-// --------- Delay Events Endpoints ---------
-
-// Log a delay/cost event (any logged-in user)
-app.post('/api/delays', authenticateToken, async (req, res) => {
-  const { site_name, reason, delay_days, cost_impact, phase } = req.body;
-  const reporter_id = req.user.userId;
+// Venderra™ Routes
+app.post('/api/vendors', authenticateToken, async (req, res) => {
   try {
-    const result = await pool.query(
-      `INSERT INTO delay_events (site_name, reason, delay_days, cost_impact, phase, reporter_id)
-       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
-      [site_name, reason, delay_days, cost_impact, phase, reporter_id]
-    );
-    res.json({ status: 'success', event: result.rows[0] });
+    const { name, contact_info, documents } = req.body;
+    if (!name || !contact_info) return res.status(400).json({ status: 'error', message: 'Name and contact info required' });
+    const vendor = await schemas.Vendor.create({ name, contact_info, documents });
+    res.json({ status: 'success', vendor });
   } catch (err) {
-    res.status(500).json({ status: 'error', message: err.message });
+    console.error('Vendor creation error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to create vendor' });
   }
 });
 
-// List all delay/cost events for dashboard (admin only)
-app.get('/api/delays', authenticateToken, authorizeAdmin, async (req, res) => {
+app.post('/api/vendor-bills', authenticateToken, async (req, res) => {
   try {
-    const result = await pool.query('SELECT * FROM delay_events ORDER BY created_at DESC');
-    res.json({ status: 'success', events: result.rows });
-  } catch (err) {
-    res.status(500).json({ status: 'error', message: err.message });
-  }
-});
-
-// --------- Safety Incidents Endpoints ---------
-
-// POST /api/safety - Report a safety incident (authenticated users)
-app.post('/api/safety', authenticateToken, async (req, res) => {
-  try {
-    const { site_name, description } = req.body;
-    if (!site_name || !description) {
-      return res.status(400).json({ status: 'error', message: 'Site name and description are required.' });
+    const { vendor_id, description, amount, due_date, doc_url } = req.body;
+    if (!vendor_id || !description || !amount || !due_date) {
+      return res.status(400).json({ status: 'error', message: 'Vendor ID, description, amount, and due date required' });
     }
-    const user_id = req.user.userId;
-
-    const result = await pool.query(
-      `INSERT INTO safety_incidents (user_id, site_name, description)
-       VALUES ($1, $2, $3) RETURNING *`,
-      [user_id, site_name, description]
-    );
-
-    res.json({ status: 'success', incident: result.rows[0] });
+    const bill = await schemas.VendorBill.create({
+      vendor_id,
+      description,
+      amount,
+      due_date,
+      doc_url,
+      uploaded_by: req.user.userId
+    });
+    res.json({ status: 'success', bill });
   } catch (err) {
-    res.status(500).json({ status: 'error', message: err.message });
+    console.error('Vendor bill creation error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to create bill' });
   }
 });
 
-// GET /api/safety - List all safety incidents (admin only)
-app.get('/api/safety', authenticateToken, authorizeAdmin, async (req, res) => {
+app.get('/api/vendor-bills', authenticateToken, async (req, res) => {
   try {
-    const result = await pool.query(
-      `SELECT si.id, si.site_name, si.happened_at, si.description, u.name as reporter_name
-       FROM safety_incidents si
-       JOIN users u ON si.user_id = u.id
-       ORDER BY si.happened_at DESC`
-    );
-    res.json({ status: 'success', incidents: result.rows });
+    const bills = await schemas.VendorBill.find().populate('vendor_id', 'name');
+    res.json({ status: 'success', bills });
   } catch (err) {
-    res.status(500).json({ status: 'error', message: err.message });
+    console.error('Vendor bill fetch error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to fetch bills' });
   }
 });
 
-// --------- Vendor Endpoints ---------
-
-// Add a vendor (admin only)
-app.post('/api/vendors', authenticateToken, authorizeAdmin, async (req, res) => {
-  const { name, contact_info, documents } = req.body;
+app.put('/api/vendor-bills/:id', authenticateToken, async (req, res) => {
   try {
-    const result = await pool.query(
-      `INSERT INTO vendors (name, contact_info, documents) VALUES ($1, $2, $3) RETURNING *`,
-      [name, contact_info, documents || {}]
-    );
-    res.json({ status: 'success', vendor: result.rows[0] });
+    const { status } = req.body;
+    if (!status) return res.status(400).json({ status: 'error', message: 'Status required' });
+    const bill = await schemas.VendorBill.findByIdAndUpdate(req.params.id, { status }, { new: true });
+    if (!bill) return res.status(404).json({ status: 'error', message: 'Bill not found' });
+    res.json({ status: 'success', bill });
   } catch (err) {
-    res.status(500).json({ status: 'error', message: err.message });
+    console.error('Vendor bill update error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to update bill' });
   }
 });
 
-// List vendors (admin + users)
-app.get('/api/vendors', authenticateToken, async (req, res) => {
+app.post('/api/vendors/nudge', authenticateToken, async (req, res) => {
   try {
-    const result = await pool.query(`SELECT * FROM vendors ORDER BY created_at DESC`);
-    res.json({ status: 'success', vendors: result.rows });
+    const bills = await schemas.VendorBill.find({ 
+      status: 'pending', 
+      due_date: { $lte: new Date(Date.now() + 24 * 60 * 60 * 1000) } 
+    }).populate('vendor_id', 'name');
+    const notifications = bills.map(bill => ({
+      vendor_id: bill.vendor_id._id,
+      message: `Reminder: Bill ${bill.description} due on ${bill.due_date.toISOString().split('T')[0]}`,
+      type: 'billing'
+    }));
+    await schemas.Notification.insertMany(notifications);
+    res.json({ status: 'success', notifications });
   } catch (err) {
-    res.status(500).json({ status: 'error', message: err.message });
+    console.error('Vendor nudge error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to send nudges' });
   }
 });
 
-// Submit/upload a vendor bill (admin only)
-app.post('/api/vendor-bills', authenticateToken, authorizeAdmin, async (req, res) => {
-  const { vendor_id, description, amount, due_date, doc_url } = req.body;
-  const uploaded_by = req.user.userId;
+app.get('/api/notifications', authenticateToken, async (req, res) => {
   try {
-    const result = await pool.query(
-      `INSERT INTO vendor_bills (vendor_id, description, amount, due_date, doc_url, uploaded_by)
-       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
-      [vendor_id, description, amount, due_date, doc_url, uploaded_by]
-    );
-    res.json({ status: 'success', bill: result.rows[0] });
+    const notifications = await schemas.Notification.find().populate('vendor_id', 'name');
+    res.json({ status: 'success', notifications });
   } catch (err) {
-    res.status(500).json({ status: 'error', message: err.message });
+    console.error('Notification fetch error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to fetch notifications' });
   }
 });
 
-// List bills (with vendor info, for admin)
-app.get('/api/vendor-bills', authenticateToken, authorizeAdmin, async (req, res) => {
+app.post('/api/vendor-portal/bills', async (req, res) => {
   try {
-    const result = await pool.query(
-      `SELECT vb.*, v.name as vendor_name FROM vendor_bills vb
-       JOIN vendors v ON vb.vendor_id = v.id
-       ORDER BY vb.uploaded_at DESC`
-    );
-    res.json({ status: 'success', bills: result.rows });
+    const { vendor_id, description, amount, due_date, doc_url } = req.body;
+    if (!vendor_id || !description || !amount || !due_date) {
+      return res.status(400).json({ status: 'error', message: 'Vendor ID, description, amount, and due date required' });
+    }
+    const bill = await schemas.VendorBill.create({
+      vendor_id,
+      description,
+      amount,
+      due_date,
+      doc_url,
+      status: 'pending'
+    });
+    res.json({ status: 'success', bill });
   } catch (err) {
-    res.status(500).json({ status: 'error', message: err.message });
+    console.error('Vendor portal bill creation error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to create bill' });
   }
 });
 
-// Update bill status (e.g. MARK as 'paid')
-app.patch('/api/vendor-bills/:id', authenticateToken, authorizeAdmin, async (req, res) => {
-  const { id } = req.params;
-  const { status } = req.body;
+// SafeCore™ Routes
+app.post('/api/safety/incidents', authenticateToken, async (req, res) => {
   try {
-    const result = await pool.query(
-      `UPDATE vendor_bills SET status = $1 WHERE id = $2 RETURNING *`,
-      [status, id]
-    );
-    if (result.rows.length === 0)
-      return res.status(404).json({ status: 'error', message: 'Bill not found' });
-    res.json({ status: 'success', bill: result.rows[0] });
+    const { site_id, description, happened_at, ppe_issued } = req.body;
+    if (!site_id || !description) return res.status(400).json({ status: 'error', message: 'Site ID and description required' });
+    const incident = await schemas.SafetyIncident.create({
+      user_id: req.user.userId,
+      site_id,
+      description,
+      happened_at: happened_at || new Date(),
+      ppe_issued: ppe_issued || false
+    });
+    res.json({ status: 'success', incident });
   } catch (err) {
-    res.status(500).json({ status: 'error', message: err.message });
+    console.error('Safety incident creation error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to create incident' });
   }
 });
 
-// --------- Anomaly Detection Endpoint ---------
+app.get('/api/safety/incidents', authenticateToken, async (req, res) => {
+  try {
+    const incidents = await schemas.SafetyIncident.find().populate('site_id', 'name');
+    res.json({ status: 'success', incidents });
+  } catch (err) {
+    console.error('Safety incident fetch error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to fetch incidents' });
+  }
+});
 
-// GET /api/anomalies - Get current anomaly reports and recommendations (admin only)
+app.get('/api/safety/scorecard', authenticateToken, async (req, res) => {
+  try {
+    const incidents = await schemas.SafetyIncident.aggregate([
+      { $group: { _id: '$user_id', count: { $sum: 1 } } },
+      { $lookup: { from: 'users', localField: '_id', foreignField: '_id', as: 'user' } },
+      { $unwind: '$user' },
+      { $project: { name: '$user.name', compliance_score: { $subtract: [100, { $multiply: ['$count', 10] } ] } } }
+    ]);
+    res.json({ status: 'success', incidents });
+  } catch (err) {
+    console.error('Safety scorecard error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to fetch scorecard' });
+  }
+});
+
+app.post('/api/audit/upload', authenticateToken, upload.single('doc'), async (req, res) => {
+  try {
+    const { type } = req.body;
+    if (!req.file || !type) return res.status(400).json({ status: 'error', message: 'Document and type required' });
+    const fileName = `audit/${Date.now()}_${req.file.originalname}`;
+    const file = bucket.file(fileName);
+    await file.save(req.file.buffer, { contentType: req.file.mimetype });
+    const fileUrl = `https://storage.googleapis.com/${process.env.GCS_BUCKET}/${fileName}`;
+    const auditDoc = await schemas.AuditDoc.create({ type, file_path: fileUrl });
+    res.json({ status: 'success', auditDoc });
+  } catch (err) {
+    console.error('Audit upload error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to upload audit document' });
+  }
+});
+
+app.get('/api/emergency-contacts', authenticateToken, async (req, res) => {
+  try {
+    const contacts = await schemas.EmergencyContact.find().populate('site_id', 'name');
+    res.json({ status: 'success', contacts });
+  } catch (err) {
+    console.error('Emergency contact fetch error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to fetch emergency contacts' });
+  }
+});
+
+// SentinelIQ™ Routes
 app.get('/api/anomalies', authenticateToken, authorizeAdmin, async (req, res) => {
   try {
     const anomalies = await detectAnomalies();
-    const recommendations = anomalies.map(a => {
-      switch (a.type) {
-        case 'Long Work Hours':
-          return 'Consider reviewing worker schedules to prevent burnout.';
-        case 'Duplicate Vendor Bills':
-          return 'Verify vendor bills and audit payment process.';
-        case 'Material Usage Spike':
-          return 'Investigate possible material wastage or theft.';
-        default:
-          return 'Review issue for possible actions.';
-      }
-    });
-
-    res.json({ status: 'success', anomalies, recommendations });
+    res.json({ status: 'success', anomalies });
   } catch (err) {
-    res.status(500).json({ status: 'error', message: err.message });
+    console.error('Anomaly fetch error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to fetch anomalies' });
   }
 });
 
-// --------- Start Server -----------
-const PORT = process.env.PORT || 8080;
-app.listen(PORT, () => {
-  console.log(`BuildCycle+ backend listening on port ${PORT}`);
+app.get('/api/suggestions', authenticateToken, async (req, res) => {
+  try {
+    const vendors = await schemas.Vendor.find().sort({ created_at: -1 }).limit(3);
+    const materials = await schemas.Material.find();
+    const result = await geminiModel.generateContent(`Suggest cost-saving material swaps for construction based on materials: ${JSON.stringify(materials)}`);
+    res.json({ status: 'success', suggestedVendors: vendors, materialSwaps: result.response.text() });
+  } catch (err) {
+    console.error('Suggestions error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to fetch suggestions' });
+  }
 });
+
+// Bonus Layer Routes
+app.get('/api/audit/export', authenticateToken, async (req, res) => {
+  try {
+    const docs = await schemas.AuditDoc.find();
+    res.json({ status: 'success', docs });
+  } catch (err) {
+    console.error('Audit export error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to export audit documents' });
+  }
+});
+
+app.get('/api/cross-site', authenticateToken, async (req, res) => {
+  try {
+    const vendorPerformance = await schemas.VendorBill.aggregate([
+      { $group: { _id: { vendor_id: '$vendor_id', site_id: '$site_id' }, total: { $sum: '$amount' } } },
+      { $lookup: { from: 'vendors', localField: '_id.vendor_id', foreignField: '_id', as: 'vendor' } },
+      { $unwind: '$vendor' },
+      { $lookup: { from: 'sites', localField: '_id.site_id', foreignField: '_id', as: 'site' } },
+      { $unwind: '$site' },
+      { $project: { vendor_name: '$vendor.name', site_name: '$site.name', total: 1 } }
+    ]);
+    res.json({ status: 'success', vendorPerformance });
+  } catch (err) {
+    console.error('Cross-site analysis error:', err.message);
+    res.status(500).json({ status: 'error', message: 'Server error: Unable to fetch cross-site data' });
+  }
+});
+
+// Health Check
+app.get('/api/health', (req, res) => {
+  res.json({ status: 'success', message: 'API is running' });
+});
+
+// Start Server
+const PORT = process.env.PORT || 8080;
+app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
