@@ -4,11 +4,9 @@ const cors = require('cors');
 const mongoose = require('mongoose');
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
-<<<<<<< HEAD
+
 const multer = require('multer');
-=======
 const { Pool } = require('pg');
->>>>>>> 690fe3e3ef7189edaf168cf90e716b782fd71e29
 const PDFDocument = require('pdfkit');
 const { Storage } = require('@google-cloud/storage');
 const { GoogleGenerativeAI } = require('@google/generative-ai');
@@ -17,25 +15,19 @@ const { GoogleGenerativeAI } = require('@google/generative-ai');
 const app = express();
 app.use(cors({ origin: process.env.FRONTEND_URL || 'https://your-frontend.vercel.app' }));
 app.use(express.json());
-<<<<<<< HEAD
 const upload = multer({ storage: multer.memoryStorage() });
 
 // Initialize MongoDB
 mongoose.connect(process.env.MONGO_DB_URL, { dbName: 'buildcycle' })
   .then(() => console.log('Connected to MongoDB'))
   .catch(err => console.error('MongoDB connection error:', err.message));
-=======
 
-
-// Configure multer for memory storage (for GCS uploads)
-const upload = multer({ storage: multer.memoryStorage() });
 
 // PostgreSQL connection pool setup
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: process.env.DATABASE_URL?.includes('render.com') ? { rejectUnauthorized: false } : false,
 });
->>>>>>> 690fe3e3ef7189edaf168cf90e716b782fd71e29
 
 // Initialize GCS
 const storage = new Storage({ credentials: JSON.parse(process.env.GCS_KEYFILE), projectId: process.env.GCS_PROJECT_ID });
@@ -955,10 +947,9 @@ app.get('/api/health', (req, res) => {
 
 // Start Server
 const PORT = process.env.PORT || 8080;
-<<<<<<< HEAD
+
 app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
-=======
+
 app.listen(PORT, () => {
   console.log(`BuildCycle+ backend listening on port ${PORT}`);
 });
->>>>>>> 690fe3e3ef7189edaf168cf90e716b782fd71e29
